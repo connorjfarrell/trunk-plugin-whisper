@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use trunk_recorder_plugin::{Attempt, ConcludedCall, Host, Manifest, Plugin, Setup, State, topic};
+use trunk_recorder_plugin::{Attempt, ConcludedCall, Host, Manifest, Plugin, Setup, State, Topic};
 
 use config::{Config, Server, SystemConfig};
 use gather::{Entry, Gather, Group};
@@ -439,7 +439,7 @@ impl Plugin for Whisper {
     type SystemConfig = SystemConfig;
 
     fn manifest() -> Manifest {
-        Manifest { name: "Whisper".into(), subscribe: vec![topic::CALL_CONCLUDED.into()], ..trunk_recorder_plugin::manifest!() }
+        Manifest { name: "Whisper".into(), subscribe: vec![Topic::CallConcluded], ..trunk_recorder_plugin::manifest!() }
     }
 
     fn start(host: Host, setup: Setup<Config, SystemConfig>) -> Result<Self, String> {
