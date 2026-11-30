@@ -11,7 +11,7 @@ authors = ["Connor Farrell"]
 publish = false
 
 [dependencies]
-trunk-recorder-plugin = "0.19.0"
+trunk-recorder-plugin = "0.19.1"
 # The settings form is drawn from your config structs' JSON Schema. Keep the
 # major version the SDK uses (1).
 schemars = "1"
