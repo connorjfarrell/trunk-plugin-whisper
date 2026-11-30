@@ -181,11 +181,12 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
                 host.call_result_took(&call.path, Outcome::Ok, "", "", took);
             }
             Attempt::Skip(why) => host.call_result(&call.path, Outcome::Skipped, why, ""),
+            Attempt::Declined(why) => host.call_result(&call.path, Outcome::Declined, why, ""),
             Attempt::Fail(why) => {
                 shared.stats.failed(&endpoint, &why, false);
                 host.call_result(&call.path, Outcome::Failed, why, "");
             }
-            Attempt::Retry(why) => {
+            Attempt::Retry(why) | Attempt::Wait(why, _) => {
                 // Stopping isn't a failed try: the call goes back, to be saved for next time.
                 if shared.closing.load(Ordering::Relaxed) {
                     waiting.put_back(key, item);
