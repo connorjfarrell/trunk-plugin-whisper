@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use trunk_recorder_plugin::{Attempt, ConcludedCall, Host, Manifest, Plugin, Setup, State, topic};
+use trunk_recorder_plugin::{Attempt, CallRecord, ConcludedCall, Product, Host, Manifest, Plugin, Setup, State, Topic};
 
 use config::{Config, Server, SystemConfig};
 use gather::{Entry, Gather, Group};
@@ -143,8 +143,8 @@ fn route(call: &ConcludedCall) -> Option<Route> {
 }
 
 /// One try at a queued call; an earlier call (backfill) that is done with, one way or another, is counted.
-fn transcribe_call(shared: &Shared, client: &Client, call: &ConcludedCall) -> Attempt {
-    let outcome = transcribe_call_inner(shared, client, call);
+fn transcribe_call(shared: &Shared, client: &Client, call: &ConcludedCall, host: &Host) -> Attempt {
+    let outcome = transcribe_call_inner(shared, client, call, host);
     if !matches!(outcome, Attempt::Retry(_)) && route(call).is_some_and(|r| r.backfill) {
         shared.backfill_finished.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
@@ -157,7 +157,7 @@ fn transcribe_call(shared: &Shared, client: &Client, call: &ConcludedCall) -> At
     outcome
 }
 
-fn transcribe_call_inner(shared: &Shared, client: &Client, call: &ConcludedCall) -> Attempt {
+fn transcribe_call_inner(shared: &Shared, client: &Client, call: &ConcludedCall, host: &Host) -> Attempt {
     let Some(Route { url, server, prompt, copies, backfill, split }) = route(call) else {
         return Attempt::Fail("the call has no server to go to".into());
     };
@@ -230,8 +230,32 @@ fn transcribe_call_inner(shared: &Shared, client: &Client, call: &ConcludedCall)
             return Attempt::Retry(format!("can't write {copy}'s transcript: {e}"));
         }
     }
+    publish(shared, host, call, &copies, &transcript, &server);
     shared.transcribed.fetch_add(1, Ordering::Relaxed);
     Attempt::Done { url: String::new() }
+}
+
+/// Hand the words to the recorder, which keeps them with the call and shows them (Trunk Recorder
+/// Pro 0.6.0+). A copy from another system is a call of its own there, so it gets them too, when its
+/// JSON was kept to say which call it is. Nothing heard: nothing to hand over.
+fn publish(shared: &Shared, host: &Host, call: &ConcludedCall, copies: &[String], t: &Transcript, server: &str) {
+    if t.text.is_empty() {
+        return;
+    }
+    let ms = |s: f64| (s.max(0.0) * 1000.0).round() as u32;
+    let words = trunk_recorder_plugin::Transcript {
+        text: t.text.clone(),
+        language: t.language.clone(),
+        model: server.to_string(),
+        segments: t.segments.iter().map(|s| trunk_recorder_plugin::Segment { start_ms: ms(s.start), end_ms: ms(s.end), text: s.text.clone(), ..Default::default() }).collect(),
+    };
+    host.product(Product::of_call(&call.path, &call.call, words.clone()));
+    for path in copies {
+        let json = shared.capture_dir.join(format!("{path}.json"));
+        if let Some(record) = std::fs::read(json).ok().and_then(|b| serde_json::from_slice::<CallRecord>(&b).ok()) {
+            host.product(Product::of_call(path, &record, words.clone()));
+        }
+    }
 }
 
 /// Find the calls recorded since `from` that have no transcript, and add them to the waiting list.
@@ -439,7 +463,7 @@ impl Plugin for Whisper {
     type SystemConfig = SystemConfig;
 
     fn manifest() -> Manifest {
-        Manifest { name: "Whisper".into(), subscribe: vec![topic::CALL_CONCLUDED.into()], ..trunk_recorder_plugin::manifest!() }
+        Manifest { name: "Whisper".into(), subscribe: vec![Topic::CallConcluded], ..trunk_recorder_plugin::manifest!() }
     }
 
     fn start(host: Host, setup: Setup<Config, SystemConfig>) -> Result<Self, String> {
@@ -722,6 +746,10 @@ mod tests {
         url
     }
 
+    fn quiet() -> Host {
+        Host::to_writer(std::io::sink())
+    }
+
     fn shared(dir: &Path, servers: Vec<Server>) -> Shared {
         Shared {
             servers,
@@ -761,13 +789,37 @@ mod tests {
     const ANSWER: &str = r#"{"language":"en","duration":1.0,"segments":[{"start":0,"end":1,"text":" Go ahead."}]}"#;
 
     #[test]
+    fn the_words_go_to_the_recorder_for_the_call_and_its_twin() {
+        let dir = temp("product");
+        let url = server(1, ANSWER);
+        let c = call(&dir, "sys/2026/11/4/5-100_851650000.0", &url, &["other/2026/11/4/5-101_771000000.0"], 0);
+        std::fs::create_dir_all(dir.join("other/2026/11/4")).unwrap();
+        let twin = CallRecord { transmission_id: "other-101".into(), ..c.call.clone() };
+        std::fs::write(dir.join("other/2026/11/4/5-101_771000000.0.json"), serde_json::to_vec(&twin).unwrap()).unwrap();
+        let cap = Capture::default();
+        let host = Host::to_writer(cap.clone());
+        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(5)), &c, &host), Attempt::Done { .. }));
+        let sent: Vec<Value> = String::from_utf8_lossy(&cap.0.lock().unwrap())
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["type"] == "call.product")
+            .collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!((sent[0]["kind"].as_str(), sent[0]["data"]["text"].as_str()), (Some("transcript"), Some("Go ahead.")));
+        assert_eq!(sent[0]["data"]["segments"][0]["end_ms"], 1000);
+        assert_eq!(sent[1]["transmission_id"], "other-101");
+        assert_eq!(sent[1]["call"]["path"], "other/2026/11/4/5-101_771000000.0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_call_is_transcribed_and_its_twins_get_the_same_words() {
         let dir = temp("flow");
         let url = server(1, ANSWER);
         let c = call(&dir, "sys/2026/11/4/5-100_851650000.0", &url, &["other/2026/11/4/5-101_771000000.0"], 0);
         std::fs::create_dir_all(dir.join("other/2026/11/4")).unwrap();
         let s = shared(&dir, vec![]);
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &c), Attempt::Done { .. }));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &c, &quiet()), Attempt::Done { .. }));
         let own: Value = serde_json::from_slice(&std::fs::read(dir.join("sys/2026/11/4/5-100_851650000.0.transcript.json")).unwrap()).unwrap();
         let twin: Value = serde_json::from_slice(&std::fs::read(dir.join("other/2026/11/4/5-101_771000000.0.transcript.json")).unwrap()).unwrap();
         assert_eq!((own["text"].as_str(), own["server"].as_str()), (Some("Go ahead."), Some("accurate")));
@@ -780,13 +832,13 @@ mod tests {
     fn a_dead_server_means_retry_a_deleted_file_means_skip_and_a_late_call_is_dropped() {
         let dir = temp("fail");
         let c = call(&dir, "sys/a/5-1_1.0", "http://127.0.0.1:9/inference", &[], 0);
-        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(2)), &c), Attempt::Retry(_)));
+        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(2)), &c, &quiet()), Attempt::Retry(_)));
         std::fs::remove_file(&c.files.wav).unwrap();
-        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(2)), &c), Attempt::Skip(_)));
+        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(2)), &c, &quiet()), Attempt::Skip(_)));
         let late = call(&dir, "sys/a/5-2_1.0", "http://127.0.0.1:9/inference", &[], 3 * 3600);
         let mut s = shared(&dir, vec![]);
         s.give_up = Some(Duration::from_secs(3600));
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(2)), &late), Attempt::Skip(m) if m.contains("minutes")));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(2)), &late, &quiet()), Attempt::Skip(m) if m.contains("minutes")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -824,7 +876,7 @@ mod tests {
         let mut s = shared(&dir, vec![]);
         s.quiet_until = Instant::now() + Duration::from_millis(1500);
         let started = Instant::now();
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &c), Attempt::Done { .. }));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &c, &quiet()), Attempt::Done { .. }));
         assert!(started.elapsed() >= Duration::from_millis(1400), "sent after only {:?}", started.elapsed());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -848,7 +900,7 @@ mod tests {
             closer.closing.store(true, Ordering::Relaxed);
         });
         let started = Instant::now();
-        let out = transcribe_call(&s, &Client::new(Duration::from_secs(60)), &c);
+        let out = transcribe_call(&s, &Client::new(Duration::from_secs(60)), &c, &quiet());
         assert!(matches!(out, Attempt::Retry(ref m) if m.contains("stopping")), "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
         assert!(!dir.join("sys/a/5-1_1.0.transcript.json").exists());
@@ -954,7 +1006,7 @@ mod tests {
         let c = ConcludedCall { path: path.into(), call: rec, files: trunk_recorder_plugin::CallFiles { wav, ..Default::default() }, ..Default::default() };
         let expected = wav::pieces_for_whisper(&wav::write(&samples, 8000), Some(PIECE_SECONDS)).unwrap();
         assert!(expected.len() >= 3);
-        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(10)), &c), Attempt::Done { .. }));
+        assert!(matches!(transcribe_call(&shared(&dir, vec![]), &Client::new(Duration::from_secs(10)), &c, &quiet()), Attempt::Done { .. }));
         assert_eq!(count.load(Ordering::SeqCst), expected.len(), "one request a piece");
         let out: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{path}.transcript.json"))).unwrap()).unwrap();
         let words = ["One.", "Two.", "Three.", "Four.", "Five."];
@@ -985,19 +1037,19 @@ mod tests {
         let s = shared(&dir, vec![]);
         let mut done = call(&dir, "sys/a/5-1_1.0", &url, &[], 0);
         done.call.extra.insert(ROUTE.into(), json!({ "url": url, "server": "accurate", "prompt": "", "copies": [], "backfill": true }));
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &done), Attempt::Done { .. }));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &done, &quiet()), Attempt::Done { .. }));
         assert_eq!(s.backfill_finished.load(Ordering::Relaxed), 1);
         let mut retry = call(&dir, "sys/a/5-2_1.0", "http://127.0.0.1:9/inference", &[], 0);
         retry
             .call
             .extra
             .insert(ROUTE.into(), json!({ "url": "http://127.0.0.1:9/inference", "server": "accurate", "prompt": "", "copies": [], "backfill": true }));
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(2)), &retry), Attempt::Retry(_)));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(2)), &retry, &quiet()), Attempt::Retry(_)));
         assert_eq!(s.backfill_finished.load(Ordering::Relaxed), 1, "a try that will be repeated isn't a finish");
         // A new call's finish isn't the backfill's.
         let url2 = server(1, ANSWER);
         let new = call(&dir, "sys/a/5-3_1.0", &url2, &[], 0);
-        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &new), Attempt::Done { .. }));
+        assert!(matches!(transcribe_call(&s, &Client::new(Duration::from_secs(5)), &new, &quiet()), Attempt::Done { .. }));
         assert_eq!(s.backfill_finished.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }

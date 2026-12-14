@@ -167,7 +167,7 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
         };
         shared.stats.in_flight.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
-        let outcome = transcribe_call(shared, &client, &call);
+        let outcome = transcribe_call(shared, &client, &call, host);
         let took = started.elapsed();
         shared.stats.in_flight.fetch_sub(1, Ordering::Relaxed);
         match outcome {
@@ -180,12 +180,12 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
                 shared.stats.ok(&endpoint, took);
                 host.call_result_took(&call.path, Outcome::Ok, "", "", took);
             }
-            Attempt::Skip(why) => host.call_result(&call.path, Outcome::Skipped, why, ""),
+            Attempt::Skip(why) | Attempt::Declined(why) => host.call_result(&call.path, Outcome::Skipped, why, ""),
             Attempt::Fail(why) => {
                 shared.stats.failed(&endpoint, &why, false);
                 host.call_result(&call.path, Outcome::Failed, why, "");
             }
-            Attempt::Retry(why) => {
+            Attempt::Retry(why) | Attempt::Wait(why, _) => {
                 // Stopping isn't a failed try: the call goes back, to be saved for next time.
                 if shared.closing.load(Ordering::Relaxed) {
                     waiting.put_back(key, item);

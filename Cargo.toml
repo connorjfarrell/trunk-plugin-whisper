@@ -2,7 +2,7 @@
 # Your plugin's id: lowercase letters, digits and dashes. It names the
 # executable, the release files and the plugin's entry in the registry.
 name = "whisper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Transcribes recorded calls with a Whisper server, choosing the model by system and talkgroup."
 license = "MIT"
@@ -11,7 +11,7 @@ authors = ["Connor Farrell"]
 publish = false
 
 [dependencies]
-trunk-recorder-plugin = "0.8.0"
+trunk-recorder-plugin = "0.22"
 # The settings form is drawn from your config structs' JSON Schema. Keep the
 # major version the SDK uses (1).
 schemars = "1"
