@@ -14,7 +14,7 @@ mod wav;
 mod whisper;
 mod worker;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use trunk_recorder_plugin::{Attempt, CallRecord, ConcludedCall, Product, Host, Manifest, Plugin, Setup, State, Topic};
+use trunk_recorder_plugin::{Attempt, CallRecord, ConcludedCall, Host, Manifest, Outcome, Plugin, Product, Setup, State, Topic};
 
 use config::{Config, Server, SystemConfig};
 use gather::{Entry, Gather, Group};
@@ -85,6 +85,27 @@ struct Whisper {
     data_dir: PathBuf,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl Shared {
+    /// The server a call the recorder just finished goes to, or why it is left out.
+    fn server_for(&self, call: &ConcludedCall) -> Result<usize, String> {
+        let rec = &call.call;
+        let Some((plan, _)) = self.systems.get(&rec.short_name) else { return Err("this system isn't set to transcribe".into()) };
+        if rec.encrypted && !rec.decrypted {
+            return Err("encrypted".into());
+        }
+        if rec.call_length < self.min_call_s {
+            return Err(format!("shorter than {} s", self.min_call_s));
+        }
+        if call.files.wav.as_os_str().is_empty() {
+            return Err("no WAV".into());
+        }
+        match plan.choose(rec) {
+            Choice::Skip => Err("this talkgroup isn't transcribed".into()),
+            Choice::Server(server) => Ok(server),
+        }
+    }
 }
 
 fn check_servers(servers: &[Server]) -> Result<(), String> {
@@ -247,7 +268,11 @@ fn publish(shared: &Shared, host: &Host, call: &ConcludedCall, copies: &[String]
         text: t.text.clone(),
         language: t.language.clone(),
         model: server.to_string(),
-        segments: t.segments.iter().map(|s| trunk_recorder_plugin::Segment { start_ms: ms(s.start), end_ms: ms(s.end), text: s.text.clone(), ..Default::default() }).collect(),
+        segments: t
+            .segments
+            .iter()
+            .map(|s| trunk_recorder_plugin::Segment { start_ms: ms(s.start), end_ms: ms(s.end), text: s.text.clone(), ..Default::default() })
+            .collect(),
     };
     host.product(Product::of_call(&call.path, &call.call, words.clone()));
     for path in copies {
@@ -268,16 +293,10 @@ fn run_backfill(from: i64, since: &str, only: &[String], shared: &Shared, waitin
     }
     let (entries, seen) = backfill::scan(&shared.capture_dir, &shared.systems, &earlier, from, unix_now(), only, shared.min_call_s);
     let groups = gather::pair_all(entries);
-    host.info(format!(
-        "backfill: {} conversation(s) to transcribe since {since}, behind the newer ones; {} calls already have one",
-        groups.len(),
-        seen.done_already
-    ));
-    shared.backfill_total.store(groups.len() as u64, Ordering::Relaxed);
     shared.backfill_finished.store(0, Ordering::Relaxed);
-    for group in groups {
-        waiting.add(group, true);
-    }
+    let added = waiting.add_backfill(groups);
+    shared.backfill_total.store(added as u64, Ordering::Relaxed);
+    host.info(format!("backfill: {added} conversation(s) to transcribe since {since}, behind the newer ones; {} calls already have one", seen.done_already));
     waiting.ready.store(true, Ordering::Release);
 }
 
@@ -344,12 +363,40 @@ struct Waiting {
     seq: AtomicU64,
     /// The backfill has added the calls it found.
     ready: AtomicBool,
+    /// Until the backfill has looked, the calls the recorder gave this run (and their copies), which it leaves out.
+    live: Mutex<Option<HashSet<String>>>,
 }
 
 impl Waiting {
     fn add(&self, group: Group, backfill: bool) {
         let key = (group.best.call.call.start_time_ms, self.seq.fetch_add(1, Ordering::Relaxed));
         self.items.lock().unwrap().insert(key, Item { group, backfill, tries: 0 });
+    }
+
+    /// Keep the paths of the calls the recorder gives the plugin, until [`Waiting::add_backfill`].
+    fn track_live(&self) {
+        *self.live.lock().unwrap() = Some(HashSet::new());
+    }
+
+    /// Calls the recorder gave the plugin this run, by path.
+    fn note_live<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+        if let Some(live) = self.live.lock().unwrap().as_mut() {
+            live.extend(paths.into_iter().map(String::from));
+        }
+    }
+
+    /// The backfill's conversations, less any the recorder gave this run (waiting, being worked on, or done): one
+    /// call is transcribed once, and reported once. How many were added. The live paths are no longer kept.
+    fn add_backfill(&self, groups: Vec<Group>) -> usize {
+        let live = self.live.lock().unwrap().take().unwrap_or_default();
+        let mut added = 0;
+        for g in groups {
+            if !live.contains(&g.best.call.path) && !g.copies.iter().any(|c| live.contains(c)) {
+                self.add(g, true);
+                added += 1;
+            }
+        }
+        added
     }
 
     fn put_back(&self, key: (i64, u64), item: Item) {
@@ -388,10 +435,38 @@ impl Waiting {
     }
 }
 
-/// Calls saved by an earlier run, one call JSON a line (the format the SDK's queue saves in): those whose audio is still there.
+/// Calls saved by an earlier run, one call JSON a line (the format the SDK's queue saves in).
 fn read_saved(path: &Path) -> Vec<ConcludedCall> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines().filter_map(|l| serde_json::from_str::<ConcludedCall>(l).ok()).filter(|c| c.files.wav.exists()).collect()
+    text.lines().filter_map(|l| serde_json::from_str::<ConcludedCall>(l).ok()).collect()
+}
+
+/// A saved call as a waiting group again, with the server the system's rules give it now. A call that won't be
+/// transcribed after all (its audio is gone, or the rules now leave it out) is reported, with its copies, here.
+fn revive(shared: &Shared, host: &Host, call: ConcludedCall) -> Option<(Group, bool)> {
+    let left_out = |call: &ConcludedCall, outcome: Outcome, why: &str| {
+        let r = route(call);
+        // An earlier call (the backfill's) isn't one the recorder is waiting to hear of.
+        if !r.as_ref().is_some_and(|r| r.backfill) {
+            worker::report(host, &call.path, &r.map(|r| r.copies).unwrap_or_default(), outcome, why, None);
+        }
+        None
+    };
+    let wav = if call.files.wav.is_absolute() { call.files.wav.clone() } else { shared.capture_dir.join(&call.files.wav) };
+    if !wav.exists() {
+        return left_out(&call, Outcome::Skipped, "the audio has been deleted");
+    }
+    // The rules as they are now decide where it goes, or whether it goes at all.
+    let system = shared.aliases.get(&call.call.short_name).unwrap_or(&call.call.short_name);
+    let by_rules = match shared.systems.get(system).map(|(plan, _)| plan.choose(&call.call)) {
+        Some(Choice::Skip) => return left_out(&call, Outcome::Skipped, "this talkgroup isn't transcribed"),
+        Some(Choice::Server(i)) => Some(i),
+        None => None,
+    };
+    if route(&call).is_none() {
+        return left_out(&call, Outcome::Failed, "the saved call has no server to go to");
+    }
+    group_from_call(call, &shared.servers, by_rules)
 }
 
 fn save_calls(path: &Path, calls: &[ConcludedCall]) -> std::io::Result<()> {
@@ -519,23 +594,25 @@ impl Plugin for Whisper {
             );
         }
 
+        let backfill_from = match cfg.backfill.from.trim() {
+            "" => None,
+            t => Some(backfill::parse_time(t).map_err(|e| format!("Transcribe calls since: {e}"))?),
+        };
         let waiting = Arc::new(Waiting::default());
+        // The backfill leaves out the calls the recorder gives this run: they are transcribed, and reported, once.
+        if backfill_from.is_some() && !shared.systems.is_empty() {
+            waiting.track_live();
+        }
         // What an earlier run left (in its own list, or in the SDK queue's, as the first version of this plugin did)
         // joins the list, so the newest of it goes first with the rest, and the queue starts empty.
         let mut revived = 0;
         for name in [SAVED_WAITING, SAVED_QUEUE] {
             let path = setup.data_dir.join(name);
             for call in read_saved(&path) {
-                // The rules as they are now decide where it goes, or whether it goes at all.
-                let system = shared.aliases.get(&call.call.short_name).unwrap_or(&call.call.short_name);
-                let by_rules = match shared.systems.get(system) {
-                    Some((plan, _)) => match plan.choose(&call.call) {
-                        Choice::Skip => continue,
-                        Choice::Server(i) => Some(i),
-                    },
-                    None => None,
-                };
-                if let Some((group, backfill)) = group_from_call(call, &shared.servers, by_rules) {
+                if let Some((group, backfill)) = revive(&shared, &host, call) {
+                    if !backfill {
+                        waiting.note_live(std::iter::once(group.best.call.path.as_str()).chain(group.copies.iter().map(String::as_str)));
+                    }
                     waiting.add(group, backfill);
                     revived += 1;
                 }
@@ -548,10 +625,6 @@ impl Plugin for Whisper {
 
         let gather = Arc::new(Mutex::new(Gather::default()));
 
-        let backfill_from = match cfg.backfill.from.trim() {
-            "" => None,
-            t => Some(backfill::parse_time(t).map_err(|e| format!("Transcribe calls since: {e}"))?),
-        };
         let (backfill_stop, bf_rx) = mpsc::channel::<()>();
         let stopping = Arc::new(AtomicBool::new(false));
         let extra_url = cfg.backfill.extra_url.trim().to_string();
@@ -658,15 +731,16 @@ impl Plugin for Whisper {
         })
     }
 
+    /// Every call the recorder gives the plugin gets one `call.result`: a call left out is reported here, and a call
+    /// taken is reported by the worker that finishes it (with its copies from other systems), or saved at stop and
+    /// reported by the next run.
     fn call_concluded(&mut self, call: ConcludedCall) {
-        let Some((plan, _)) = self.shared.systems.get(&call.call.short_name) else { return };
-        let rec = &call.call;
-        if (rec.encrypted && !rec.decrypted) || rec.call_length < self.shared.min_call_s || call.files.wav.as_os_str().is_empty() {
-            return;
-        }
-        match plan.choose(rec) {
-            Choice::Skip => {}
-            Choice::Server(server) => self.gather.lock().unwrap().add(Entry { arrived: Instant::now(), call, server }),
+        match self.shared.server_for(&call) {
+            Ok(server) => {
+                self.waiting.note_live([call.path.as_str()]);
+                self.gather.lock().unwrap().add(Entry { arrived: Instant::now(), call, server })
+            }
+            Err(why) => self.host.call_result(&call.path, Outcome::Skipped, why, ""),
         }
     }
 
@@ -705,7 +779,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::Path;
-    use trunk_recorder_plugin::{CallRecord, EndpointState};
+    use trunk_recorder_plugin::{CallRecord, EndpointState, HostMessage, SystemInfo, testing};
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("whisper-{name}-{}", std::process::id()));
@@ -862,9 +936,18 @@ mod tests {
         // The system's rules, when they can be asked, decide the server instead of what was saved.
         let (again, _) = group_from_call(read_saved(&path).into_iter().next().unwrap(), &servers, Some(0)).unwrap();
         assert_eq!(again.best.server, 0);
-        // A call whose audio is gone isn't brought back.
+        // A call whose audio is gone isn't brought back, and it and its copy are reported.
         std::fs::remove_file(dir.join("sys/a/5-1_1.0.wav")).unwrap();
-        assert!(read_saved(&path).is_empty());
+        let (host, said) = testing::capture();
+        assert!(revive(&s, &host, read_saved(&path).remove(0)).is_none());
+        let r = said.output().results();
+        assert_eq!(
+            r.iter().map(|r| (r.0.as_str(), r.1, r.2.as_str())).collect::<Vec<_>>(),
+            [
+                ("sys/a/5-1_1.0", Outcome::Skipped, "the audio has been deleted"),
+                ("other/x/5-1_2.0", Outcome::Skipped, "sys/a/5-1_1.0, the copy chosen to transcribe: the audio has been deleted")
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1172,10 +1255,12 @@ mod tests {
         let stop = AtomicBool::new(false);
         std::thread::scope(|sc| {
             sc.spawn(|| run_worker("lane 1", Kind::Lane(None), &s, &waiting, &host, &stop));
-            wait_until(20, || cap.results().len() == 3);
+            wait_until(20, || waiting.len() == 0 && s.stats.in_flight.load(Ordering::Relaxed) == 0);
             stop.store(true, Ordering::Relaxed);
         });
-        assert_eq!(cap.results().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["ok", "ok", "ok"]);
+        // All three are transcribed; the earlier one (the backfill's) isn't reported: the recorder didn't give it.
+        assert!((1..=3).all(|n| dir.join(format!("sys/a/5-{n}000_1.0.transcript.json")).exists()));
+        assert_eq!(cap.results().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["ok", "ok"]);
         let m = s.stats.metrics(&waiting);
         assert_eq!((m.queued, m.retrying, m.in_flight), (Some(0), Some(0), Some(0)));
         assert_eq!(m.endpoints.len(), 1);
@@ -1246,6 +1331,129 @@ mod tests {
         assert!(dir.join("sys/a/5-1000_1.0.transcript.json").exists());
         assert!(!dir.join("sys/a/5-2000_1.0.transcript.json").exists() && !dir.join("sys/a/5-3000_1.0.transcript.json").exists());
         assert_eq!(waiting.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hello for the SDK's test harness: one server that never answers, and "sys1" transcribed except talkgroup 7.
+    /// "sys2" isn't transcribed.
+    fn hello_with_rules(dir: &Path) -> trunk_recorder_plugin::Hello {
+        let mut hello = testing::hello(dir, json!({ "servers": [{ "name": "accurate", "url": "http://127.0.0.1:9/inference" }] }));
+        hello.systems[0].config = json!({ "transcribe": true, "rules": [{ "talkgroups": ["7"], "tier": "skip" }] });
+        hello.systems.push(SystemInfo {
+            index: 1,
+            short_name: "sys2".into(),
+            kind: trunk_recorder_plugin::SystemKind::P25,
+            config: Value::Null,
+            ..Default::default()
+        });
+        hello
+    }
+
+    #[test]
+    fn every_call_left_out_is_reported_as_skipped_once() {
+        let dir = testing::temp_dir("whisper-left-out");
+        let other_system = testing::call(&dir, "sys2", 101);
+        let mut encrypted = testing::call(&dir, "sys1", 102);
+        encrypted.call.encrypted = true;
+        let mut short = testing::call(&dir, "sys1", 103);
+        short.call.call_length = 0.5;
+        let mut no_wav = testing::call(&dir, "sys1", 104);
+        no_wav.files.wav = PathBuf::new();
+        let ruled_out = testing::call(&dir, "sys1", 7);
+        let taken = testing::call(&dir, "sys1", 105);
+        let left_out = [&other_system, &encrypted, &short, &no_wav, &ruled_out].map(|c| c.path.clone());
+        let out = testing::run::<Whisper>(
+            [HostMessage::Hello(hello_with_rules(&dir))]
+                .into_iter()
+                .chain([other_system, encrypted, short, no_wav, ruled_out, taken.clone()].map(HostMessage::CallConcluded)),
+        );
+        assert!(out.ready());
+        let r = out.results();
+        assert_eq!(r.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), left_out, "each left-out call once, in order, and nothing else");
+        assert!(r.iter().all(|r| r.1 == Outcome::Skipped && !r.2.is_empty()), "{r:?}");
+        // The call taken is still waiting for its twin at stop: saved, to be reported by the next run.
+        assert!(std::fs::read_to_string(dir.join("data").join(SAVED_WAITING)).unwrap().contains(&taken.path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_calls_that_will_not_be_transcribed_after_all_are_reported_at_start() {
+        let dir = testing::temp_dir("whisper-revive");
+        let hello = hello_with_rules(&dir);
+        let s = shared(&dir, vec![Server { name: "accurate".into(), url: "http://127.0.0.1:9/inference".into(), ..Default::default() }]);
+        let group = |call: ConcludedCall, copies: Vec<String>| Group { best: Entry { arrived: Instant::now(), call, server: 0 }, copies };
+        let gone = testing::call(&dir, "sys1", 101);
+        std::fs::remove_file(&gone.files.wav).unwrap();
+        let ruled_out = testing::call(&dir, "sys1", 7);
+        let kept = testing::call(&dir, "sys1", 102);
+        // An earlier call (the backfill's) whose audio is gone: dropped, and not reported.
+        let earlier = testing::call(&dir, "sys1", 103);
+        std::fs::remove_file(&earlier.files.wav).unwrap();
+        let groups = [group(gone.clone(), vec!["sys2/x/101".into()]), group(ruled_out.clone(), vec![]), group(kept.clone(), vec![])];
+        let mut saved: Vec<_> = groups.iter().map(|g| routed(&s, g, false, None)).collect();
+        saved.push(routed(&s, &group(earlier, vec![]), true, None));
+        save_calls(&dir.join("data").join(SAVED_WAITING), &saved).unwrap();
+        let out = testing::run::<Whisper>([HostMessage::Hello(hello)]);
+        assert!(out.ready());
+        let r: Vec<_> = out.results().into_iter().map(|r| (r.0, r.1)).collect();
+        assert_eq!(r, [(gone.path, Outcome::Skipped), ("sys2/x/101".into(), Outcome::Skipped), (ruled_out.path, Outcome::Skipped)]);
+        // The one still to do is saved again, not reported.
+        assert!(std::fs::read_to_string(dir.join("data").join(SAVED_WAITING)).unwrap().contains(&kept.path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_two_systems_recorded_is_reported_for_both_copies() {
+        let dir = temp("twins");
+        std::fs::create_dir_all(dir.join("other/a")).unwrap();
+        let (url, _count) = counting_server(vec!["Alpha."]);
+        let s = shared(&dir, vec![Server { name: "accurate".into(), url, ..Default::default() }]);
+        let waiting = Waiting::default();
+        let done = Group { copies: vec!["other/a/5-1000_2.0".into()], ..long_group(&dir, "sys/a/5-1000_1.0", 1000, 3) };
+        waiting.add(done, false);
+        // One whose audio is gone by the time a worker has it: skipped, and so is its copy.
+        let gone = Group { copies: vec!["other/a/5-2000_2.0".into()], ..long_group(&dir, "sys/a/5-2000_1.0", 2000, 3) };
+        std::fs::remove_file(&gone.best.call.files.wav).unwrap();
+        waiting.add(gone, false);
+        let (host, said) = testing::capture();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| run_worker("lane 1", Kind::Lane(None), &s, &waiting, &host, &stop));
+            wait_until(20, || said.output().results().len() >= 4);
+            stop.store(true, Ordering::Relaxed);
+        });
+        let all = said.output().results();
+        assert_eq!(all[1].2, "sys/a/5-2000_1.0, the copy chosen to transcribe: the audio has been deleted");
+        assert_eq!(all[3].2, "transcribed from sys/a/5-1000_1.0");
+        let r: Vec<_> = all.into_iter().map(|r| (r.0, r.1)).collect();
+        assert_eq!(
+            r,
+            [
+                ("sys/a/5-2000_1.0".to_string(), Outcome::Skipped),
+                ("other/a/5-2000_2.0".to_string(), Outcome::Skipped),
+                ("sys/a/5-1000_1.0".to_string(), Outcome::Ok),
+                ("other/a/5-1000_2.0".to_string(), Outcome::Ok),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_backfill_leaves_out_calls_the_recorder_gave_this_run() {
+        let dir = temp("backfill-live");
+        let group = |path: &str, copies: &[&str]| Group { copies: copies.iter().map(|c| c.to_string()).collect(), ..long_group(&dir, path, 1000, 1) };
+        let found = || vec![group("sys/a/5-1_1.0", &[]), group("sys/a/5-2_1.0", &["other/a/5-2_2.0"]), group("sys/a/5-3_1.0", &[])];
+        let waiting = Waiting::default();
+        waiting.track_live();
+        // A call waiting (or being worked on, or done), and the copy of another conversation.
+        waiting.note_live(["sys/a/5-1_1.0"]);
+        waiting.note_live(["other/a/5-2_2.0"]);
+        assert_eq!(waiting.add_backfill(found()), 1);
+        assert_eq!(waiting.pop_newest_where(|_| true).unwrap().1.group.best.call.path, "sys/a/5-3_1.0");
+        // Once the backfill has looked, the live calls aren't kept; and with no backfill they never are.
+        waiting.note_live(["sys/a/5-9_1.0"]);
+        assert!(waiting.live.lock().unwrap().is_none());
+        assert_eq!(Waiting::default().add_backfill(found()), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
