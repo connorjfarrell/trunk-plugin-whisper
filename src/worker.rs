@@ -170,7 +170,10 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
         let outcome = transcribe_call(shared, &client, &call);
         let took = started.elapsed();
         shared.stats.in_flight.fetch_sub(1, Ordering::Relaxed);
-        match outcome {
+        let (copies, backfill) = (item.group.copies.clone(), item.backfill);
+        let mut retried = false;
+        // What became of the call, unless it is to be tried again: (outcome, why, how long the work took).
+        let result = match outcome {
             Attempt::Done { .. } => {
                 if down {
                     host.info(format!("{name}: {endpoint} is answering again"));
@@ -178,12 +181,12 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
                 }
                 failures = 0;
                 shared.stats.ok(&endpoint, took);
-                host.call_result_took(&call.path, Outcome::Ok, "", "", took);
+                Some((Outcome::Ok, String::new(), Some(took)))
             }
-            Attempt::Skip(why) => host.call_result(&call.path, Outcome::Skipped, why, ""),
+            Attempt::Skip(why) => Some((Outcome::Skipped, why, None)),
             Attempt::Fail(why) => {
                 shared.stats.failed(&endpoint, &why, false);
-                host.call_result(&call.path, Outcome::Failed, why, "");
+                Some((Outcome::Failed, why, None))
             }
             Attempt::Retry(why) => {
                 // Stopping isn't a failed try: the call goes back, to be saved for next time.
@@ -197,17 +200,40 @@ pub fn run_worker(name: &str, kind: Kind, shared: &Shared, waiting: &Waiting, ho
                     host.warn(format!("{name}: {endpoint} isn't answering ({why}); trying again after a pause"));
                     down = true;
                 }
+                failures += 1;
+                retried = true;
                 item.tries += 1;
                 if item.tries >= MAX_TRIES {
-                    host.call_result(&call.path, Outcome::Failed, format!("gave up after {} tries: {why}", item.tries), "");
+                    Some((Outcome::Failed, format!("gave up after {} tries: {why}", item.tries), None))
                 } else {
                     waiting.put_back(key, item);
-                }
-                failures += 1;
-                if pause(BACKOFF_S[(failures - 1).min(BACKOFF_S.len() - 1)], stopping) {
-                    return;
+                    None
                 }
             }
+        };
+        // An earlier call (the backfill's) wasn't given to the plugin by the recorder, which isn't waiting to hear of it.
+        if let Some((outcome, why, took)) = result.filter(|_| !backfill) {
+            report(host, &call.path, &copies, outcome, &why, took);
+        }
+        if retried && pause(BACKOFF_S[(failures - 1).min(BACKOFF_S.len() - 1)], stopping) {
+            return;
+        }
+    }
+}
+
+/// Tell the recorder what became of a conversation: once for the copy worked on (`path`), and once for each copy
+/// another system recorded, which the recorder gave the plugin too and waits to hear about. A copy is told which
+/// call was transcribed for it, or why that one wasn't.
+pub fn report(host: &Host, path: &str, copies: &[String], outcome: Outcome, why: &str, took: Option<Duration>) {
+    for (p, copy_of) in std::iter::once((path, None)).chain(copies.iter().map(|c| (c.as_str(), Some(path)))) {
+        let why = match (outcome, copy_of) {
+            (Outcome::Ok, Some(of)) => format!("transcribed from {of}"),
+            (_, Some(of)) => format!("{of}, the copy chosen to transcribe: {why}"),
+            (_, None) => why.to_string(),
+        };
+        match took {
+            Some(t) => host.call_result_took(p, outcome, why, "", t),
+            None => host.call_result(p, outcome, why, ""),
         }
     }
 }
