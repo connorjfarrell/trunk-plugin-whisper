@@ -361,9 +361,9 @@ dependencies = [
 
 [[package]]
 name = "trunk-recorder-plugin"
-version = "0.8.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da2b5da860ea26119864505f20aa59c0628c8d7959bdef9c794ec1868fc21c1"
+checksum = "deee58578af5c40d485feed45b09193de02beb86282dbe8518bb1a36e0f9107e"
 dependencies = [
  "schemars",
  "serde",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "whisper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars",
  "serde",
