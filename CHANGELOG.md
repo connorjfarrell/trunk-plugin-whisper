@@ -8,6 +8,10 @@ Each version's section is its GitHub release notes.
   the Listen and Radio pages, the Listen filter searches them, and interfaces and apps get them. The
   `.transcript.json` files are written as before.
 - Built on plugin SDK 0.23.
+- Reports every call it doesn't transcribe as skipped (another system, encrypted, too short, no WAV, a talkgroup
+  rule), and each copy of a call two systems recorded, so Trunk Recorder Pro no longer keeps those calls' files as
+  if Whisper had failed on them. Earlier calls the backfill finds aren't reported, and aren't transcribed twice.
+  (From aaron42net's #3.)
 
 ## [0.1.0] — 2026-11-04
 
