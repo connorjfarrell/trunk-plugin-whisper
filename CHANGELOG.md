@@ -7,7 +7,7 @@ Each version's section is its GitHub release notes.
 - Transcripts are handed to Trunk Recorder Pro (0.6.0 or newer), which keeps them with their calls: they show on
   the Listen and Radio pages, the Listen filter searches them, and interfaces and apps get them. The
   `.transcript.json` files are written as before.
-- Built on plugin SDK 0.22.
+- Built on plugin SDK 0.23.
 
 ## [0.1.0] — 2026-11-04
 
